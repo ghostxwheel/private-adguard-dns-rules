@@ -33,6 +33,12 @@ const TMP = `${OUTPUT}.tmp`;
 const ADBLOCK_RULE_RE = /^(@@)?\|\|[a-z0-9_*.-]+\^(\$[a-z0-9,=~|_.-]+)?$/i;
 // At least two labels, letters/digits/hyphen/underscore only, max 253 chars.
 const LOOSE_HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9_-]{1,63}\.)+[a-z0-9_-]{1,63}$/i;
+// IPv4 rules stay: AdGuard Home blocks DNS answers that contain the address.
+// Only the hosts-file sink/loopback addresses are dropped.
+const SINK_IP_RE = /^(0\.0\.0\.0|127(\.\d{1,3}){3})$/;
+// Multi-label names from /etc/hosts headers (single-label ones already fail
+// LOOSE_HOSTNAME_RE).
+const HOSTS_FILE_NAMES = new Set(['localhost.localdomain']);
 
 // Mirrors compress.js's extractHostnames(): "a.b.c" -> ["a.b.c", "b.c", "c"]
 function parentChain(hostname) {
@@ -61,8 +67,10 @@ async function main() {
     passedThrough: 0,
     looseHostname: 0,
     droppedInvalid: 0,
+    droppedInvalidHost: 0,
   };
   const invalidSamples = [];
+  const invalidHostSamples = [];
 
   // entries preserves original encounter order; each item is either
   // { host: 'example.com' } (compressible, subject to redundancy check)
@@ -72,8 +80,19 @@ async function main() {
   const seenRaw = new Set();
   const allHosts = new Set(); // full hostname universe, for the redundancy pass
 
+  // Every hostname goes through one final check, whichever parser produced it.
+  // hostlist-compiler's parsers accept things that aren't usable domains:
+  // "||millida.net/^" came out of loadAdblockRuleProperties with the slash
+  // kept, and /etc/hosts headers yield "localhost", "local", "broadcasthost",
+  // "0.0.0.0" etc. Trailing "/" and "." are stripped; what's left must have at
+  // least two labels and must not be 0.0.0.0/127.x or a hosts-file name.
   function addHost(hostname) {
-    const key = hostname.toLowerCase();
+    const key = hostname.toLowerCase().replace(/[/.]+$/, '');
+    if (!LOOSE_HOSTNAME_RE.test(key) || SINK_IP_RE.test(key) || HOSTS_FILE_NAMES.has(key)) {
+      stats.droppedInvalidHost++;
+      if (invalidHostSamples.length < 10) invalidHostSamples.push(hostname.slice(0, 120));
+      return;
+    }
     allHosts.add(key);
     if (!seenHosts.has(key)) {
       seenHosts.add(key);
@@ -156,9 +175,18 @@ async function main() {
       addRaw(trimmed);
       continue;
     }
-    if (LOOSE_HOSTNAME_RE.test(trimmed)) {
+    // Also accepts a trailing "/" or "." ("millida.net/"), which addHost strips.
+    const noTrailing = trimmed.replace(/[/.]+$/, '');
+    if (LOOSE_HOSTNAME_RE.test(noTrailing)) {
       stats.looseHostname++;
-      addHost(trimmed);
+      addHost(noTrailing);
+      continue;
+    }
+    // Same for "||millida.net/^".
+    const slashRule = trimmed.match(/^\|\|([a-z0-9_.-]+)[/.]+\^$/i);
+    if (slashRule && LOOSE_HOSTNAME_RE.test(slashRule[1])) {
+      stats.looseHostname++;
+      addHost(slashRule[1]);
       continue;
     }
     stats.droppedInvalid++;
@@ -210,6 +238,10 @@ async function main() {
   console.log('[normalize-blacklist] dropped invalid lines:', stats.droppedInvalid);
   if (invalidSamples.length > 0) {
     console.log('[normalize-blacklist] invalid line samples:', JSON.stringify(invalidSamples));
+  }
+  console.log('[normalize-blacklist] dropped invalid hostnames:', stats.droppedInvalidHost);
+  if (invalidHostSamples.length > 0) {
+    console.log('[normalize-blacklist] invalid hostname samples:', JSON.stringify(invalidHostSamples));
   }
   console.log('[normalize-blacklist] discarded as redundant subdomains:', redundantSubdomains);
   console.log('[normalize-blacklist] output lines:', outputLines);
